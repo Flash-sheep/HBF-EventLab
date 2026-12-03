@@ -63,6 +63,24 @@ void address_mapping() {
     rejects([&] { zones.commit_swap(0, 0, 1, [] { throw std::runtime_error("cache refused"); }); });
     check(zones.mapped_zone(0, 0) == 2 && zones.generation(0).value == 2, "failed invalidation must not commit swap");
     zones.cancel_quiesce(0, 0, 1);
+    // A far-end untouched zone still has the identity mapping. Pinning it
+    // must protect its mapping without materializing the rest of the device.
+    auto large_geometry=d.geometry();
+    large_geometry.blocks_per_bank*=1000000;
+    const StaticDeviceDescription large(large_geometry,d.capabilities(),d.configuration(),
+                                        d.topology(),d.capacity_policy());
+    ZoneMapping large_zones(large);
+    const auto last=large_geometry.channel_dlus()/large.configuration().zone_size_dlus-1;
+    const auto end=ChannelAddress{0,LocalByteAddress{large_geometry.channel_bytes()-host_unit_bytes}};
+    check(large_zones.mapped_zone(0,last)==last,"untouched last zone maps to itself");
+    auto far=large_zones.pin(end);
+    check(far && far->media().dlu.value==large_geometry.channel_dlus()-1,"pin at end of large device");
+    large_zones.declare_discardable(0,last);large_zones.declare_discardable(0,0);
+    check(large_zones.quiesce_pair(0,last,0),"quiesce far-end zone");
+    check(large_zones.commit_swap(0,last,0,[]{})==RemapResult::InFlight,"far-end lease fences swap");
+    far.reset();
+    check(large_zones.commit_swap(0,last,0,[]{})==RemapResult::Applied,"far-end swap after drain");
+    check(large_zones.mapped_zone(0,last)==0 && large_zones.mapped_zone(0,0)==last,"far-end mapping survives swap");
     auto use = zones.pin({0, LocalByteAddress{0}}); use.reset();
     zones.quiesce_pair(0, 0, 1);
     check(zones.commit_swap(0, 0, 1, [] {}) == RemapResult::NotDiscardable, "new IO consumes Host discard declaration");

@@ -1,4 +1,5 @@
 #include "hbf_eventlab/runtime/zone_mapping.hpp"
+#include <unordered_map>
 #include <utility>
 
 namespace hbf_eventlab {
@@ -8,12 +9,21 @@ struct MappingState {
         bool discardable = false;
         std::optional<std::uint64_t> quiesced_with;
     };
-    struct Channel { std::vector<Zone> zones; Generation generation; };
-    std::uint64_t zone_dlus, channel_bytes;
+    struct Channel { std::unordered_map<std::uint64_t,Zone> zones; Generation generation; };
+    std::uint64_t zone_dlus, channel_bytes, zones_per_channel;
     std::vector<Channel> channels;
+    void check_zone(ChannelId ch, std::uint64_t z) const {
+        if (ch >= channels.size() || z >= zones_per_channel) throw std::out_of_range("zone outside channel");
+    }
     Zone& zone(ChannelId ch, std::uint64_t z) {
-        if (ch >= channels.size() || z >= channels[ch].zones.size()) throw std::out_of_range("zone outside channel");
-        return channels[ch].zones[static_cast<std::size_t>(z)];
+        check_zone(ch,z);
+        return channels[ch].zones.try_emplace(z,Zone{z}).first->second;
+    }
+    Zone* find_zone(ChannelId ch, std::uint64_t z) {
+        check_zone(ch,z);
+        auto& zones=channels[ch].zones;
+        const auto it=zones.find(z);
+        return it==zones.end()?nullptr:&it->second;
     }
     std::uint64_t zone_of(ChannelAddress a) {
         if (a.channel >= channels.size() || a.local.value >= channel_bytes) throw std::out_of_range("local address outside channel");
@@ -27,22 +37,18 @@ MappingLease::MappingLease(MappingLease&& other) noexcept
     : state_(std::move(other.state_)), channel_(other.channel_), zone_(other.zone_),
       media_(other.media_), generation_(other.generation_) {}
 MappingLease::~MappingLease() {
-    if (state_) --state_->channels[channel_].zones[static_cast<std::size_t>(zone_)].in_flight;
+    if (state_) --state_->channels[channel_].zones.at(zone_).in_flight;
 }
 ZoneMapping::ZoneMapping(const StaticDeviceDescription& d) : state_(std::make_shared<MappingState>()) {
     state_->zone_dlus = d.configuration().zone_size_dlus;
     state_->channel_bytes = d.geometry().channel_bytes();
     state_->channels.resize(d.geometry().host_channels);
-    const auto count = d.geometry().channel_dlus() / state_->zone_dlus;
-    for (auto& ch : state_->channels) {
-        ch.zones.resize(static_cast<std::size_t>(count));
-        for (std::uint64_t z = 0; z < count; ++z) ch.zones[static_cast<std::size_t>(z)].target = z;
-    }
+    state_->zones_per_channel = d.geometry().channel_dlus() / state_->zone_dlus;
 }
 MediaAddress ZoneMapping::translate(ChannelAddress a) const {
     const auto z = state_->zone_of(a);
     const auto local_dlu = a.local.value / dlu_bytes;
-    return {a.channel, MediaDlu{state_->zone(a.channel, z).target * state_->zone_dlus + local_dlu % state_->zone_dlus},
+    return {a.channel, MediaDlu{mapped_zone(a.channel,z) * state_->zone_dlus + local_dlu % state_->zone_dlus},
             static_cast<std::uint32_t>(a.local.value % dlu_bytes)};
 }
 Generation ZoneMapping::generation(ChannelId ch) const { return state_->channels.at(ch).generation; }
@@ -50,9 +56,9 @@ std::optional<MappingLease> ZoneMapping::pin(ChannelAddress a) {
     require_unmanaged(); return pin_impl(a);
 }
 bool ZoneMapping::begin_logical_use(ChannelAddress a) {
-    auto& zone=state_->zone(a.channel,state_->zone_of(a));
-    if (zone.quiesced_with) return false;
-    zone.discardable=false;
+    auto* zone=state_->find_zone(a.channel,state_->zone_of(a));
+    if (zone && zone->quiesced_with) return false;
+    if (zone) zone->discardable=false;
     return true;
 }
 std::optional<MappingLease> ZoneMapping::pin_impl(ChannelAddress a, bool existing_logical_reader) {
@@ -94,23 +100,24 @@ RemapResult ZoneMapping::commit_swap(ChannelId ch, std::uint64_t a, std::uint64_
     require_unmanaged(); return commit_swap_impl(ch, a, b, invalidate);
 }
 RemapResult ZoneMapping::swap_status(ChannelId ch, std::uint64_t a, std::uint64_t b) const {
-    const auto& x = state_->zone(ch, a); const auto& y = state_->zone(ch, b);
-    if (a == b || x.quiesced_with != std::optional<std::uint64_t>{b} || y.quiesced_with != std::optional<std::uint64_t>{a})
+    const auto* x = state_->find_zone(ch, a); const auto* y = state_->find_zone(ch, b);
+    if (a == b || !x || !y || x->quiesced_with != std::optional<std::uint64_t>{b} || y->quiesced_with != std::optional<std::uint64_t>{a})
         return RemapResult::NotQuiesced;
-    if (x.in_flight || y.in_flight) return RemapResult::InFlight;
-    if (!x.discardable || !y.discardable) return RemapResult::NotDiscardable;
+    if (x->in_flight || y->in_flight) return RemapResult::InFlight;
+    if (!x->discardable || !y->discardable) return RemapResult::NotDiscardable;
     return RemapResult::Applied;
 }
 void ZoneMapping::require_unmanaged() const {
     if (managed_) throw std::logic_error("use CapacityRetirementCoordinator for managed mappings");
 }
 bool ZoneMapping::has_pins() const {
-    for (const auto& ch : state_->channels) for (const auto& z : ch.zones)
+    for (const auto& ch : state_->channels) for (const auto& [id,z] : ch.zones)
         if (z.in_flight) return true;
     return false;
 }
 bool ZoneMapping::quiesced(ChannelAddress a) const {
-    return state_->zone(a.channel, state_->zone_of(a)).quiesced_with.has_value();
+    const auto* zone=state_->find_zone(a.channel,state_->zone_of(a));
+    return zone && zone->quiesced_with.has_value();
 }
 RemapResult ZoneMapping::commit_swap_impl(ChannelId ch, std::uint64_t a, std::uint64_t b,
         const std::function<void()>& invalidate) {
@@ -127,5 +134,8 @@ RemapResult ZoneMapping::commit_swap_impl(ChannelId ch, std::uint64_t a, std::ui
     x.quiesced_with.reset(); y.quiesced_with.reset();
     return RemapResult::Applied;
 }
-std::uint64_t ZoneMapping::mapped_zone(ChannelId ch, std::uint64_t z) const { return state_->zone(ch, z).target; }
+std::uint64_t ZoneMapping::mapped_zone(ChannelId ch, std::uint64_t z) const {
+    const auto* zone=state_->find_zone(ch,z);
+    return zone?zone->target:z;
+}
 } // namespace hbf_eventlab
