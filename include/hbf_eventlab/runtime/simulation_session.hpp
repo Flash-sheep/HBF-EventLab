@@ -24,6 +24,8 @@ public:
     SimulationSession& operator=(const SimulationSession&)=delete;
     void set_completion_handler(std::function<void(const GlobalCompletion&)>);
     void set_input_capacity_handler(std::function<void(InputCapacity)>);
+    void set_device_trace(std::function<void(const DeviceTrace&)>);
+    void enable_fifo_response_batching();
     // External registration: outside advance/callbacks, before close_input.
     // Rejected batches have the same input-contract atomicity as Host::submit.
     void submit(const std::vector<GlobalRequest>&);
@@ -64,6 +66,7 @@ public:
     std::optional<Tick> next_event_time();
     const HostDriver& host() const { return host_; }
     const DeviceDriver& device() const { return device_; }
+    void complete_idle_read_pages(const std::vector<IdleReadPage>&, const std::vector<IdleCacheAction>&);
     const ResolvedSimulationConfiguration& configuration() const { return config_; }
 private:
     void outside_execution() const;

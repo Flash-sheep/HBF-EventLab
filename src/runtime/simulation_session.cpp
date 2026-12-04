@@ -1,6 +1,14 @@
 #include "hbf_eventlab/runtime/simulation_session.hpp"
 
 namespace hbf_eventlab {
+void SimulationSession::complete_idle_read_pages(const std::vector<IdleReadPage>& pages,
+                                                const std::vector<IdleCacheAction>& actions) {
+    outside_execution();
+    healthy();
+    if (next_event_time() || !host_.activity().drained() || !device_.activity().drained())
+        throw std::logic_error("batch cache update requires an idle session");
+    device_.complete_idle_read_pages(pages, actions);
+}
 namespace {
 struct FlagScope {
     bool& flag;
@@ -45,6 +53,18 @@ void SimulationSession::submit(const std::vector<GlobalRequest>& input) {
     const auto r=try_submit(input);
     if(r.disposition!=InputDisposition::Registered)
         throw std::invalid_argument(r.disposition==InputDisposition::TooLarge?"input batch exceeds resident budget":"input backpressured; use try_submit");
+}
+void SimulationSession::set_device_trace(std::function<void(const DeviceTrace&)> trace) {
+    outside_execution();
+    healthy();
+    if (started_ || input_closed_) throw std::logic_error("attach device trace before starting Session");
+    device_.set_trace(std::move(trace));
+}
+void SimulationSession::enable_fifo_response_batching() {
+    outside_execution();
+    healthy();
+    if (started_ || input_closed_) throw std::logic_error("configure batching before starting Session");
+    device_.enable_fifo_response_batching();
 }
 void SimulationSession::set_input_capacity_handler(std::function<void(InputCapacity)> handler) {
     outside_execution();healthy();

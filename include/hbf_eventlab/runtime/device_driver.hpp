@@ -10,6 +10,7 @@
 #include <variant>
 #include <memory>
 #include <queue>
+#include <set>
 
 namespace hbf_eventlab {
 struct DeviceActivity {
@@ -24,12 +25,26 @@ struct DeviceStatistics {
                   senses=0, cache_hits=0, programs=0, erases=0, window_batches=0,
                   cache_blocked=0, ingress_attempts=0;
 };
+struct FifoBatchStatistics {
+    std::uint64_t batches=0, responses=0, saved_boundaries=0;
+};
 struct DeviceTrace {
     const char* action;
     Tick at;
     ChannelId channel;
     std::uint64_t identity;
     std::optional<PhysicalNandAddress> target;
+    std::uint64_t response_sequence=0, response_bytes=0;
+};
+struct IdleReadPage {
+    PhysicalNandAddress address;
+    std::uint32_t fragments;
+    bool hit;
+};
+struct IdleCacheAction {
+    PhysicalNandAddress address;
+    bool fill;
+    std::optional<std::uint32_t> slot = {};
 };
 // Autonomous local-device execution. HostDriver supplies Global splitting/recovery.
 // All mutation lives on the EventQueue thread. Events and supplied policies outlive driver.
@@ -60,6 +75,9 @@ public:
     const WritePath& writes() const { return writes_; }
     const ReadPath& reads() const { return reads_; }
     const BankCache& cache() const { return cache_; }
+    std::optional<IdleReadPage> inspect_idle_read_page(ChannelAddress, std::uint64_t fragments,
+            GlobalByteAddress first, std::uint64_t stride, std::uint64_t content) const;
+    void complete_idle_read_pages(const std::vector<IdleReadPage>&, const std::vector<IdleCacheAction>&);
     const BufferBudget& ingress(ChannelId ch) const;
     const BufferBudget& egress(ChannelId ch) const { return egress_.budget(ch); }
     const DeviceRuntimeState& resources() const { return runtime_; }
@@ -72,6 +90,8 @@ public:
     // Fault input and optional streaming diagnostics; no unbounded history in Device.
     void set_program_outcome(std::function<ProgramOutcome(const ProgramOperation&)> f) { outcome_=std::move(f); }
     void set_trace(std::function<void(const DeviceTrace&)> f) { trace_=std::move(f); }
+    void enable_fifo_response_batching();
+    const FifoBatchStatistics& fifo_batch_statistics() const { return fifo_batch_stats_; }
     void declare_discardable(ChannelId,std::uint64_t);
     bool quiesce_pair(ChannelId,std::uint64_t,std::uint64_t);
     void cancel_quiesce(ChannelId,std::uint64_t,std::uint64_t);
@@ -113,6 +133,7 @@ private:
         // acquired Egress space. A smaller key can become ready later.
         using EgressKey=std::pair<std::uint64_t,std::uint64_t>;
         std::priority_queue<EgressKey,std::vector<EgressKey>,std::greater<EgressKey>> egress_fifo;
+        std::set<std::uint64_t> not_in_egress;
         std::map<std::uint64_t,Transaction*> egress_custom;
         std::map<DluKey,std::uint64_t> programs;
         std::map<CandidateId,std::uint64_t> erases;
@@ -132,12 +153,14 @@ private:
     void execute_media(ChannelId);
     void queue_responses(ChannelId);
     void start_response(ChannelId);
+    bool start_fifo_batch(ChannelId);
     void deliver(std::uint64_t);
     void notify_cache(BankKey);
     void notify_bank(BankKey);
     bool prior_sense(const Transaction&,BankKey) const;
     void notify_sense_order(const Transaction&);
-    void emit(const char*,ChannelId,std::uint64_t,std::optional<PhysicalNandAddress> = {});
+    void emit(const char*,ChannelId,std::uint64_t,std::optional<PhysicalNandAddress> = {},
+              std::uint64_t response_sequence=0,std::uint64_t response_bytes=0);
     Transaction* find(ChannelId,CommandId);
     static WaitKey bank_wait(WaitReason,BankKey);
     StaticDeviceDescription description_;
@@ -165,6 +188,8 @@ private:
     std::set<EventId> events_owned_;
     std::uint64_t next_attempt_=0;
     DeviceStatistics stats_;
+    FifoBatchStatistics fifo_batch_stats_;
+    bool fifo_response_batching_=false;
     IStatisticsSink* statistics_sink_=nullptr;
     std::function<ProgramOutcome(const ProgramOperation&)> outcome_=[](const auto&){return ProgramOutcome::Success;};
     std::function<void(const DeviceTrace&)> trace_;

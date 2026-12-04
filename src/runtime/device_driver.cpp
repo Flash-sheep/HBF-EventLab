@@ -1,7 +1,45 @@
 #include "hbf_eventlab/runtime/device_driver.hpp"
+#include "hbf_eventlab/host/workload.hpp"
 #include <algorithm>
 
 namespace hbf_eventlab {
+std::optional<IdleReadPage> DeviceDriver::inspect_idle_read_page(
+        ChannelAddress address, std::uint64_t fragments, GlobalByteAddress first,
+        std::uint64_t stride, std::uint64_t content) const {
+    const auto logical = layout_.logical_view(address);
+    if (!fragments || capacity_.retired(logical.block) || capacity_.quiesced(address) ||
+        fragments > (dlu_bytes - logical.byte_offset) / host_unit_bytes) return {};
+    const auto physical = capacity_.inspect(address);
+    if (media_.unusable(block_of(physical))) return {};
+    const auto* page = media_.read(physical);
+    if (!page) return {};
+    for (std::uint64_t i = 0; i < fragments; ++i) {
+        if (page->at(physical.byte_offset / host_unit_bytes + i) !=
+            token_for(content, GlobalByteAddress{checked_add(first.value, checked_mul(i, stride))}))
+            return {};
+    }
+    return IdleReadPage{physical, static_cast<std::uint32_t>(fragments), cache_.contains(physical)};
+}
+
+void DeviceDriver::complete_idle_read_pages(const std::vector<IdleReadPage>& pages,
+                                            const std::vector<IdleCacheAction>& actions) {
+    // An empty Host/device horizon makes intermediate cache actions unobservable.
+    for (const auto& page : pages)
+        if (cache_.contains(page.address) != page.hit || !media_.read(page.address))
+            throw std::logic_error("idle read cache or media changed before completion");
+    for (const auto& action : actions) {
+        if (!action.fill) {
+            if (!cache_.pin(action.address)) throw std::logic_error("idle read lost a planned cache hit");
+            continue;
+        }
+        const auto* data = media_.read(action.address);
+        const auto fill = action.slot ?
+            std::optional<CacheFill>{cache_.begin_idle_fill(action.address, data, *action.slot)} :
+            cache_.begin_fill(action.address, data);
+        if (!fill) throw std::logic_error("idle read cannot reserve a cache slot");
+        cache_.finish_fill(*fill);
+    }
+}
 void DeviceDriver::set_statistics_sink(IStatisticsSink& sink) {
     if(next_attempt_||statistics_sink_)throw std::logic_error("attach Device statistics once before handoff");
     writes_.set_statistics_sink(sink);
@@ -78,8 +116,14 @@ EventId DeviceDriver::schedule(Tick at,EventPhase phase,std::function<void()> f)
     });
     events_owned_.insert(*id); return *id;
 }
-void DeviceDriver::emit(const char* action,ChannelId ch,std::uint64_t id,std::optional<PhysicalNandAddress> target) {
-    if(trace_) trace_({action,events_.now(),ch,id,target});
+void DeviceDriver::emit(const char* action,ChannelId ch,std::uint64_t id,
+                        std::optional<PhysicalNandAddress> target,std::uint64_t sequence,std::uint64_t bytes) {
+    if(trace_) trace_({action,events_.now(),ch,id,target,sequence,bytes});
+}
+void DeviceDriver::enable_fifo_response_batching() {
+    if (next_attempt_ || config_.ucie_scheduler != "fifo")
+        throw std::logic_error("configure FIFO response batching before input");
+    fifo_response_batching_ = true;
 }
 WaitKey DeviceDriver::bank_wait(WaitReason reason,BankKey b) { return {reason,b.channel,b.die,b.bank,0}; }
 void DeviceDriver::notify_cache(BankKey b) { signals_.notify(bank_wait(WaitReason::CacheSpace,b)); }
@@ -231,6 +275,10 @@ bool DeviceDriver::admit(Transaction& t) {
     channels_[ch]->rx.release(cmd.op==Op::Write?cmd.size_bytes:0);
     t.input.data.clear(); t.input.data.shrink_to_fit(); // Assembly/Egress now owns accepted payload.
     t.accepted_sequence=++stats_.accepted; emit("accepted",ch,t.id.value);
+    if (fifo_response_batching_) {
+        auto& pending = channels_[ch]->not_in_egress;
+        pending.emplace_hint(pending.end(), t.accepted_sequence);
+    }
     if(statistics_sink_)statistics_sink_->observe(StatAttemptAdvanced{t.id,AttemptMilestone::Accepted,events_.now()});
     if(t.acceptance) {
         const AcceptedNotice notice{t.id,ch,cmd.id,events_.now()};
@@ -485,20 +533,75 @@ void DeviceDriver::queue_responses(ChannelId ch) {
         if(t.wait) {signals_.cancel(*t.wait);t.wait.reset();}
         remove_window(t); clear_read_candidate(t); t.stage=Stage::Egress;
         channel.responses_ready.erase(current);
+        if (fifo_response_batching_) channel.not_in_egress.erase(t.accepted_sequence);
         if(config_.ucie_scheduler=="fifo")
             channel.egress_fifo.emplace(t.accepted_sequence,t.id.value);
         else
             channel.egress_custom.emplace(t.id.value,&t);
-        emit("egress-ready",ch,t.id.value);
+        emit("egress-ready",ch,t.id.value,{},t.accepted_sequence,
+             config_.ucie.overhead.response_control_bytes + (t.egress_in_path ? host_unit_bytes : 0));
     }
     // Responses that own an Egress slot already have been moved above, even
     // when the buffer was full. The remaining reservations need a budget change.
     if(waiting_only_for_space && !channel.responses_ready.empty())
         channel.egress_blocked_at=used();
 }
+bool DeviceDriver::start_fifo_batch(ChannelId ch) {
+    auto& channel = *channels_[ch];
+    auto& queue = channel.egress_fifo;
+    if (trace_ || queue.size() < 2) return false;
+    const auto& link = config_.ucie;
+    const auto service = link.serialization(link.overhead.response_control_bytes + host_unit_bytes);
+    if (link.overhead.response_fixed_latency == Tick{} ||
+        !(link.overhead.response_fixed_latency < service)) return false;
+    const auto& pending = channel.not_in_egress;
+    // Future accepts get higher sequence numbers. An older accepted response
+    // outside Egress could still become ready and win the next arbitration.
+    const auto can_send = [&] {
+        return !queue.empty() && (pending.empty() || queue.top().first < *pending.begin()) &&
+               transactions_.at(queue.top().second).egress_in_path;
+    };
+    if (!can_send()) return false;
+    const auto first = queue.top();
+    queue.pop();
+    if (!can_send()) {
+        queue.push(first);
+        return false;
+    }
+    auto at = events_.now();
+    std::uint64_t count = 0;
+    const auto launch = [&](std::uint64_t id) {
+        auto& t = transactions_.at(id);
+        if (t.stage != Stage::Egress) throw std::logic_error("invalid batched Egress response");
+        t.stage = Stage::ResponseLink;
+        ++channel.response_flights;
+        ++count;
+        at = after(at, service);
+        // Deliver each fragment at its original timestamp and release its
+        // Egress/BankCache ownership through the ordinary completion path.
+        schedule(after(at, link.overhead.response_fixed_latency), EventPhase::Completion,
+                 [this,id] { deliver(id); });
+    };
+    channel.response_busy = true;
+    launch(first.second);
+    do {
+        const auto id = queue.top().second;
+        queue.pop();
+        launch(id);
+    } while (can_send());
+    schedule(at, EventPhase::Completion, [this,ch] {
+        channels_[ch]->response_busy = false;
+        request_pump(ch);
+    });
+    ++fifo_batch_stats_.batches;
+    fifo_batch_stats_.responses += count;
+    fifo_batch_stats_.saved_boundaries += count-1;
+    return true;
+}
 void DeviceDriver::start_response(ChannelId ch) {
     RuntimeScope timing(signals_.runtime_profile(),RuntimeRegion::DeviceResponseLink);
     auto& channel=*channels_[ch]; if(channel.response_busy) return;
+    if (fifo_response_batching_ && start_fifo_batch(ch)) return;
     const auto candidate=[this,ch](const Transaction& t) -> TransferCandidateView {
         const auto& cmd=t.input.command;
         const auto payload=cmd.op==Op::Read && reads_.response(ch,cmd.id)->data?host_unit_bytes:0;
@@ -529,7 +632,7 @@ void DeviceDriver::start_response(ChannelId ch) {
     const auto serialized=after(events_.now(),config_.ucie.serialization(chosen.service_bytes));
     schedule(serialized,EventPhase::Completion,[this,ch] { channels_[ch]->response_busy=false; request_pump(ch); });
     schedule(after(serialized,config_.ucie.overhead.response_fixed_latency),EventPhase::Completion,[this,id]{deliver(id);});
-    emit("response-issue",ch,id);
+    emit("response-issue",ch,id,{},t.accepted_sequence,chosen.service_bytes);
 }
 void DeviceDriver::deliver(std::uint64_t id) {
     auto& t=transactions_.at(id); const auto& cmd=t.input.command; const auto ch=cmd.address.channel;
@@ -545,7 +648,9 @@ void DeviceDriver::deliver(std::uint64_t id) {
     }
     t.egress.reset(); t.stage=Stage::Feedback;
     auto& channel=*channels_[ch]; --channel.response_flights; ++channel.feedback;
-    ++stats_.delivered; emit("delivered",ch,id);
+    ++stats_.delivered;
+    emit("delivered",ch,id,{},t.accepted_sequence,
+         config_.ucie.overhead.response_control_bytes + (t.egress_in_path ? host_unit_bytes : 0));
     if(statistics_sink_)std::visit([&](const auto& response) {
         statistics_sink_->observe(StatAttemptDelivered{t.id,events_.now(),cmd.op,static_cast<std::uint8_t>(response.status)});
     },*t.delivered);

@@ -7,12 +7,19 @@
 
 namespace hbf_eventlab {
 struct CacheFill { BankKey bank; std::uint32_t slot; Generation generation; };
+struct IdleBankCacheSlot {
+    std::optional<PhysicalNandAddress> tag;
+    std::uint64_t age = 0;
+};
 // Two 4KiB slots per physical Bank. Invalidating a tag never destroys pinned results.
 class BankCache final : public IReadResultStorage {
 public:
     bool contains(PhysicalNandAddress) const;
     bool can_fill(BankKey) const;
+    bool would_evict(PhysicalNandAddress) const;
+    std::array<IdleBankCacheSlot,2> idle_slots(BankKey) const;
     std::optional<CacheFill> begin_fill(PhysicalNandAddress,const PageData*);
+    CacheFill begin_idle_fill(PhysicalNandAddress,const PageData*,std::uint32_t slot);
     void finish_fill(CacheFill);
     void cancel_fill(CacheFill);
     std::optional<ReadResultLease> pin(PhysicalNandAddress);
@@ -39,6 +46,8 @@ private:
         bool filling=false, fill_valid=false;
     };
     struct Ref { CacheFill slot; std::uint32_t fragment; };
+    static std::optional<std::uint32_t> fill_slot(const std::array<Slot,2>&);
+    CacheFill fill(PhysicalNandAddress,const PageData*,std::uint32_t);
     Slot& get(CacheFill);
     const Slot& get(CacheFill) const;
     ReadResultLease reference(CacheFill,std::uint32_t);
