@@ -26,6 +26,7 @@ public:
     void set_input_capacity_handler(std::function<void(InputCapacity)>);
     void set_device_trace(std::function<void(const DeviceTrace&)>);
     void enable_fifo_response_batching();
+    void initialize_read_only_range(GlobalByteAddress, std::uint64_t bytes, std::uint64_t content);
     // External registration: outside advance/callbacks, before close_input.
     // Rejected batches have the same input-contract atomicity as Host::submit.
     void submit(const std::vector<GlobalRequest>&);
@@ -67,6 +68,10 @@ public:
     const HostDriver& host() const { return host_; }
     const DeviceDriver& device() const { return device_; }
     void complete_idle_read_pages(const std::vector<IdleReadPage>&, const std::vector<IdleCacheAction>&);
+    // At an open tick, take ownership of an already-materialized FIFO return tail.
+    void adopt_read_return_tails(const std::vector<IdleReadPage>&, const std::vector<IdleCacheAction>&,
+                                 const std::vector<ReadReturnTail>&,
+                                 const std::vector<std::pair<Tick,std::function<void()>>>&);
     const ResolvedSimulationConfiguration& configuration() const { return config_; }
 private:
     void outside_execution() const;

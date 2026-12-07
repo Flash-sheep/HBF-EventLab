@@ -57,7 +57,9 @@ public:
     InputAdmission try_submit(const std::vector<GlobalRequest>&);
     InputAdmission try_submit(const GlobalRequest& r) { return try_submit(std::vector<GlobalRequest>{r}); }
     InputAdmission try_start_incremental(const std::vector<GlobalRequest>&);
-    InputCapacity input_capacity() const { return {config_.max_resident_fragments,work_.size(),input_generation_}; }
+    InputCapacity input_capacity() const {
+        return {config_.max_resident_fragments,work_.size()+reserved_returns_,input_generation_};
+    }
     HostStorage storage() const;
     // A coalesced event on reclaimed capacity, not a guarantee a batch fits.
     void set_input_capacity_handler(std::function<void(InputCapacity)>);
@@ -79,6 +81,11 @@ public:
     bool workload_success() const;
     std::string waiting_reason() const;
 private:
+    friend class SimulationSession;
+    void reserve_read_returns(std::size_t);
+    void release_read_return();
+    void notify_input_capacity();
+    std::size_t reserved_returns_=0;
     friend struct HostIndexTestAccess; // Full-scan oracle defined only in tests.
     enum class UnitStage { Queued,Handed,Done,Cancelled };
     enum class RetryKind { None, PendingLimit, Timeout, Order };

@@ -40,6 +40,44 @@ void DeviceDriver::complete_idle_read_pages(const std::vector<IdleReadPage>& pag
         cache_.finish_fill(*fill);
     }
 }
+void DeviceDriver::reserve_read_return_tail(const ReadReturnTail& tail, std::function<void()> host_release) {
+    if(tail.deliveries.empty()) return;
+    const auto ch=tail.channel;
+    auto& lane=*channels_.at(ch);
+    admission_.reserve_return_credit(ch,tail.deliveries.size());
+    const Tick serialized{tail.deliveries.back().value-config_.ucie.overhead.response_fixed_latency.value};
+    if(events_.now()<serialized) {
+        lane.response_busy=true;
+        schedule(serialized,EventPhase::Completion,[this,ch] {
+            channels_[ch]->response_busy=false;
+            request_pump(ch);
+        });
+    }
+    const auto initial=tail.deliveries.size()-tail.future_admissions.size();
+    for(std::size_t i=0;i<initial;++i) {
+        const auto slot=egress_.reserve(ch);
+        if(!slot) throw std::logic_error("imported read exceeds Egress capacity");
+        lane.imported_egress.push_back(*slot);
+    }
+    lane.imported_admissions.assign(tail.future_admissions.begin(),tail.future_admissions.end());
+    for(const auto& [due,address]:tail.cache_releases) {
+        auto pin=cache_.restore_pin(address);
+        if(!pin) throw std::logic_error("imported read lost its cache slot");
+        lane.imported_pins.emplace(due,std::pair{bank_of(address),std::move(*pin)});
+    }
+    for(const auto due:tail.deliveries) {
+        schedule(due,EventPhase::Completion,[this,ch,host_release] {
+            auto& completed=channels_[ch]->imported_egress;
+            if(completed.empty()) throw std::logic_error("imported read lost its Egress slot");
+            egress_.release(completed.front());
+            completed.pop_front();
+            admission_.release_return_credit(ch);
+            signals_.notify(WaitKey::channel_key(WaitReason::ResultSpace,egress_.space_channel(ch)));
+            schedule(events_.now(),EventPhase::Arrival,host_release);
+            request_pump(ch);
+        });
+    }
+}
 void DeviceDriver::set_statistics_sink(IStatisticsSink& sink) {
     if(next_attempt_||statistics_sink_)throw std::logic_error("attach Device statistics once before handoff");
     writes_.set_statistics_sink(sink);
@@ -502,6 +540,19 @@ void DeviceDriver::execute_media(ChannelId ch) {
 void DeviceDriver::queue_responses(ChannelId ch) {
     RuntimeScope timing(signals_.runtime_profile(),RuntimeRegion::DeviceResponseQueue);
     auto& channel=*channels_[ch];
+    while(!channel.imported_admissions.empty() && !(events_.now()<channel.imported_admissions.front())) {
+        if(channel.imported_admissions.front()!=events_.now())
+            throw std::logic_error("missed imported read Egress admission");
+        const auto slot=egress_.reserve(ch);
+        if(!slot) throw std::logic_error("imported read lost its Egress reservation");
+        channel.imported_egress.push_back(*slot);
+        channel.imported_admissions.pop_front();
+    }
+    while(!channel.imported_pins.empty() && !(events_.now()<channel.imported_pins.begin()->first)) {
+        const auto bank=channel.imported_pins.begin()->second.first;
+        channel.imported_pins.erase(channel.imported_pins.begin());
+        notify_cache(bank);
+    }
     if(channel.responses_ready.empty()) return;
     const auto& budget=egress_.budget(ch);
     const auto used=[&budget]{return std::make_pair(budget.entries(),budget.bytes());};

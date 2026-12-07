@@ -74,22 +74,28 @@ void BankCache::finish_fill(CacheFill f) {
 }
 void BankCache::cancel_fill(CacheFill f) { auto& s=get(f); if(!s.filling) throw std::logic_error("fill already ended");
     s.filling=false; --filling_; s.tag.reset(); }
-ReadResultLease BankCache::reference(CacheFill f,std::uint32_t offset) {
+ReadResultLease BankCache::reference(CacheFill f,std::uint32_t offset,bool touch) {
     if(offset>=dlu_bytes || offset%host_unit_bytes) throw std::invalid_argument("bad Cache fragment");
     auto& s=get(f); const ReadResultId id{checked_add(next_,1)};
     refs_.emplace(id,Ref{f,offset/host_unit_bytes}); if(s.references++==0) ++protected_; next_=id.value;
-    s.age=checked_add(age_,1); age_=s.age;
+    if(touch) { s.age=checked_add(age_,1); age_=s.age; }
     return ReadResultLease(*this,id);
 }
 ReadResultLease BankCache::pin_fill(CacheFill f,std::uint32_t offset) {
     if(!get(f).filling) throw std::logic_error("not a fill"); return reference(f,offset);
 }
 std::optional<ReadResultLease> BankCache::pin(PhysicalNandAddress a) {
+    return pin(a,true);
+}
+std::optional<ReadResultLease> BankCache::restore_pin(PhysicalNandAddress a) {
+    return pin(a,false);
+}
+std::optional<ReadResultLease> BankCache::pin(PhysicalNandAddress a,bool touch) {
     auto it=banks_.find(bank_of(a)); if(it==banks_.end()) return {};
     for(std::uint32_t i=0;i<2;++i) {
         const auto& s=it->second[i];
         if(!s.filling && s.tag && same_page(*s.tag,a))
-            return reference({bank_of(a),i,s.generation},a.byte_offset);
+            return reference({bank_of(a),i,s.generation},a.byte_offset,touch);
     }
     return {};
 }

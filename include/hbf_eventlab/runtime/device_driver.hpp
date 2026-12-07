@@ -9,6 +9,7 @@
 #include "hbf_eventlab/policies/execution_policies.hpp"
 #include <variant>
 #include <memory>
+#include <deque>
 #include <queue>
 #include <set>
 
@@ -45,6 +46,13 @@ struct IdleCacheAction {
     PhysicalNandAddress address;
     bool fill;
     std::optional<std::uint32_t> slot = {};
+};
+// All data are ready. Older accepted fragments reserve Egress in FIFO order.
+struct ReadReturnTail {
+    ChannelId channel;
+    std::vector<Tick> deliveries;
+    std::vector<Tick> future_admissions;
+    std::vector<std::pair<Tick,PhysicalNandAddress>> cache_releases;
 };
 // Autonomous local-device execution. HostDriver supplies Global splitting/recovery.
 // All mutation lives on the EventQueue thread. Events and supplied policies outlive driver.
@@ -97,6 +105,8 @@ public:
     void cancel_quiesce(ChannelId,std::uint64_t,std::uint64_t);
     RemapResult commit_swap(ChannelId,std::uint64_t,std::uint64_t);
 private:
+    friend class SimulationSession;
+    void reserve_read_return_tail(const ReadReturnTail&, std::function<void()>);
     enum class Stage { Link, Ingress, Accepted, Egress, ResponseLink, Feedback };
     struct Transaction {
         TransferAttemptId id;
@@ -137,6 +147,9 @@ private:
         std::map<std::uint64_t,Transaction*> egress_custom;
         std::map<DluKey,std::uint64_t> programs;
         std::map<CandidateId,std::uint64_t> erases;
+        std::deque<ReadResultId> imported_egress;
+        std::deque<Tick> imported_admissions;
+        std::multimap<Tick,std::pair<BankKey,ReadResultLease>> imported_pins;
     };
     EventId schedule(Tick,EventPhase,std::function<void()>);
     void pump(ChannelId);

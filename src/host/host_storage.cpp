@@ -32,7 +32,8 @@ InputAdmission HostDriver::admit_input(const std::vector<GlobalRequest>& input,b
         return {InputDisposition::TooLarge,count,input_capacity()};
     }
     auto prepared=prepare(input); // all ordinary contract errors precede mutation
-    if(config_.max_resident_fragments && count>config_.max_resident_fragments-work_.size()) {
+    const auto capacity=input_capacity();
+    if(capacity.limit && count>capacity.limit-capacity.resident) {
         if(profile_) {profile_->add(RuntimeCounter::InputBackpressured);profile_->add(RuntimeCounter::BackpressuredFragments,count);}
         return {InputDisposition::Backpressured,count,input_capacity()};
     }
@@ -107,10 +108,22 @@ void HostDriver::reclaim() {
             it=release_globals_.erase(it);
         } else ++it;
     }
-    if(work_.size()<before) {
-        input_generation_=checked_add(input_generation_,1);
-        if(input_capacity_handler_&&!input_capacity_event_)
-            input_capacity_event_=schedule(events_.now(),[this]{input_capacity_event_.reset();input_capacity_handler_(input_capacity());});
-    }
+    if(work_.size()<before) notify_input_capacity();
+}
+void HostDriver::reserve_read_returns(std::size_t count) {
+    const auto capacity=input_capacity();
+    if(capacity.limit && count>capacity.limit-capacity.resident)
+        throw std::logic_error("imported reads exceed Host capacity");
+    reserved_returns_+=count;
+}
+void HostDriver::release_read_return() {
+    if(!reserved_returns_) throw std::logic_error("imported read Host capacity underflow");
+    --reserved_returns_;
+    notify_input_capacity();
+}
+void HostDriver::notify_input_capacity() {
+    input_generation_=checked_add(input_generation_,1);
+    if(input_capacity_handler_&&!input_capacity_event_)
+        input_capacity_event_=schedule(events_.now(),[this]{input_capacity_event_.reset();input_capacity_handler_(input_capacity());});
 }
 } // namespace hbf_eventlab

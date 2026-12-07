@@ -1,6 +1,34 @@
 #include "hbf_eventlab/runtime/simulation_session.hpp"
+#include <algorithm>
 
 namespace hbf_eventlab {
+void SimulationSession::initialize_read_only_range(GlobalByteAddress address, std::uint64_t bytes,
+                                                  std::uint64_t content) {
+    outside_execution();
+    healthy();
+    const auto& values = config_.values();
+    const auto& g = config_.description().geometry();
+    const auto group = checked_mul(checked_mul(g.block_group_dlus(), dlu_bytes), g.host_channels);
+    const auto page_group = checked_mul(dlu_bytes, g.host_channels);
+    if (started_ || input_closed_ || !host_.activity().drained() || values.address.interleave_bytes != host_unit_bytes ||
+        address.value < values.address.global_base.value ||
+        (address.value - values.address.global_base.value) % group || !bytes || bytes % page_group)
+        throw std::invalid_argument("Initial HBF data requires an idle session and block-aligned 64B striped coverage");
+    interleaver_.map(GlobalByteAddress{checked_add(address.value, bytes - 1)});
+    const auto lane_count = g.lanes();
+    for (std::uint64_t offset = 0; offset < bytes; offset += group) {
+        const auto dlus = std::min(group, bytes - offset) / page_group;
+        for (std::uint64_t lane = 0; lane < std::min(lane_count, dlus); ++lane) {
+            const auto pages = static_cast<PageId>(1 + (dlus - 1 - lane) / lane_count);
+            for (ChannelId channel = 0; channel < g.host_channels; ++channel) {
+                const auto first = GlobalByteAddress{address.value + offset + lane * page_group + channel * host_unit_bytes};
+                const auto physical = device_.capacity_.inspect(interleaver_.map(first));
+                device_.media_.initialize_block(physical, pages, first, lane_count * page_group,
+                                                host_unit_bytes * g.host_channels, content);
+            }
+        }
+    }
+}
 void SimulationSession::complete_idle_read_pages(const std::vector<IdleReadPage>& pages,
                                                 const std::vector<IdleCacheAction>& actions) {
     outside_execution();
@@ -15,6 +43,61 @@ struct FlagScope {
     explicit FlagScope(bool& value):flag(value) { flag=true; }
     ~FlagScope() { flag=false; }
 };
+}
+void SimulationSession::adopt_read_return_tails(const std::vector<IdleReadPage>& pages,
+        const std::vector<IdleCacheAction>& actions, const std::vector<ReadReturnTail>& tails,
+        const std::vector<std::pair<Tick,std::function<void()>>>& completions) {
+    outside_execution();healthy();
+    if(input_closed_ || !accepts_at_floor() || next_event_time() ||
+       !host_.activity().drained() || !device_.activity().drained() ||
+       device_.configuration().ucie_scheduler!="fifo")
+        throw std::logic_error("read return handoff requires an open idle FIFO tick");
+    const auto& config=device_.configuration();
+    const auto propagation=config.ucie.overhead.response_fixed_latency.value;
+    const auto serialization=config.ucie.serialization(config.ucie.overhead.response_control_bytes
+                                                        + host_unit_bytes).value;
+    std::size_t count=0;
+    std::set<ChannelId> channels;
+    std::set<Tick> delivery_times;
+    const auto egress_limit=std::min(config.buffers.egress.entries,config.buffers.egress.payload_bytes/host_unit_bytes);
+    for(const auto& tail:tails) {
+        const auto queued=tail.future_admissions.size();
+        if(tail.channel>=device_.description().geometry().host_channels || !channels.insert(tail.channel).second ||
+           tail.deliveries.size()>device_.description().configuration().mocs_selected ||
+           queued>tail.deliveries.size() || tail.deliveries.size()-queued>egress_limit ||
+           (queued && (tail.deliveries.size()-queued!=egress_limit ||
+            !std::equal(tail.future_admissions.begin(),tail.future_admissions.end(),tail.deliveries.begin()))))
+            throw std::invalid_argument("invalid imported FIFO occupancy");
+        for(const auto& [at,address]:tail.cache_releases)
+            if(address.channel!=tail.channel ||
+               !std::binary_search(tail.future_admissions.begin(),tail.future_admissions.end(),at))
+                throw std::invalid_argument("invalid imported cache release");
+        std::optional<Tick> prior;
+        for(const auto due:tail.deliveries) {
+            if(due<now() || due.value<propagation ||
+               (prior && (due.value<prior->value || due.value-prior->value!=serialization)))
+                throw std::invalid_argument("invalid imported FIFO delivery time");
+            prior=due;
+            delivery_times.insert(due);
+        }
+        count+=tail.deliveries.size();
+    }
+    const auto capacity=input_capacity();
+    if(!count || (capacity.limit && count>capacity.limit-capacity.resident) ||
+       std::any_of(completions.begin(),completions.end(),[&](const auto& entry) {
+           return !entry.second || !delivery_times.count(entry.first);
+       })) throw std::invalid_argument("invalid imported read completion or Host capacity");
+    device_.complete_idle_read_pages(pages,actions);
+    host_.reserve_read_returns(count);
+    for(const auto& tail:tails) device_.reserve_read_return_tail(tail,[this]{host_.release_read_return();});
+    for(const auto& [at,callback]:completions) {
+        events_.schedule_at(at,EventPhase::Completion,[this,callback] {
+            // Device deliveries at this tick first enqueue Host release in Arrival.
+            events_.schedule_at(events_.now(),EventPhase::Arrival,[this,callback] {
+                FlagScope feedback(in_feedback_);callback();
+            });
+        });
+    }
 }
 SimulationSession::SimulationSession(ResolvedSimulationConfiguration config,IStatisticsSink* sink,RuntimeProfile* profile)
     :config_(std::move(config)),device_(config_.description(),config_.values().execution,events_),

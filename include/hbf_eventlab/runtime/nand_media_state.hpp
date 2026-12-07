@@ -2,6 +2,7 @@
 #include "hbf_eventlab/architecture/device_description.hpp"
 #include "hbf_eventlab/interfaces/assembly_storage.hpp"
 #include <map>
+#include <optional>
 
 namespace hbf_eventlab {
 // Functional media state only: no command timing, ECC, analog failure model or resources.
@@ -12,14 +13,31 @@ public:
     explicit NandMediaState(Geometry g) : geometry_(g) { g.validate(); }
     void erase(PhysicalBlockKey);
     void program(PhysicalNandAddress, const PageData&);
+    void initialize_block(PhysicalNandAddress, PageId count, GlobalByteAddress first,
+                          std::uint64_t page_stride, std::uint64_t fragment_stride,
+                          std::uint64_t content);
     const PageData* read(PhysicalNandAddress) const;
     void mark_unusable(PhysicalBlockKey);
     bool unusable(PhysicalBlockKey) const;
     std::uint64_t erase_count(PhysicalBlockKey) const;
 private:
-    struct Block { std::uint64_t erases = 0; PageId next_page = 0; bool unusable = false; std::map<PageId, PageData> pages; };
+    struct InitialData {
+        PageId pages;
+        GlobalByteAddress first;
+        std::uint64_t page_stride, fragment_stride, content;
+    };
+    struct Block {
+        std::uint64_t erases = 0;
+        PageId next_page = 0;
+        bool unusable = false;
+        std::map<PageId, PageData> pages;
+        std::optional<InitialData> initial;
+    };
     void validate(PhysicalBlockKey) const;
     Geometry geometry_;
     std::map<PhysicalBlockKey, Block> blocks_;
+    // Borrowed views of initial pages are used or copied synchronously by the device.
+    mutable std::optional<std::pair<PhysicalBlockKey, PageId>> initial_view_key_;
+    mutable PageData initial_view_{};
 };
 } // namespace hbf_eventlab

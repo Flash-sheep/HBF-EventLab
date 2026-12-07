@@ -23,6 +23,7 @@ public:
     void finish_fill(CacheFill);
     void cancel_fill(CacheFill);
     std::optional<ReadResultLease> pin(PhysicalNandAddress);
+    std::optional<ReadResultLease> restore_pin(PhysicalNandAddress);
     ReadResultLease pin_fill(CacheFill,std::uint32_t byte_offset);
     void invalidate(PhysicalBlockKey) noexcept;
     void invalidate_page(PhysicalNandAddress) noexcept;
@@ -50,7 +51,8 @@ private:
     CacheFill fill(PhysicalNandAddress,const PageData*,std::uint32_t);
     Slot& get(CacheFill);
     const Slot& get(CacheFill) const;
-    ReadResultLease reference(CacheFill,std::uint32_t);
+    ReadResultLease reference(CacheFill,std::uint32_t,bool touch=true);
+    std::optional<ReadResultLease> pin(PhysicalNandAddress,bool touch);
     std::map<BankKey,std::array<Slot,2>> banks_;
     std::map<ReadResultId,Ref> refs_;
     std::uint64_t next_=0,age_=0;

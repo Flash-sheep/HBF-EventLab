@@ -42,13 +42,13 @@ std::vector<CommandFragment> normalize_command(const HostCommand& cmd, const Sta
     return std::move(result.fragments);
 }
 CommandAdmission::CommandAdmission(std::uint32_t channels, std::uint32_t limit, AdmissionWaitRegistry& notifications, AdmissionMode mode)
-    : limit_(limit), mode_(mode), notifications_(notifications), accepted_(channels) {
+    : limit_(limit), mode_(mode), notifications_(notifications), accepted_(channels), reserved_returns_(channels) {
     if (!channels || !limit) throw std::invalid_argument("admission dimensions must be positive");
 }
 SubmitResult CommandAdmission::try_accept(const HostCommand& cmd) {
     auto& channel = accepted_.at(cmd.address.channel);
     if (channel.count(cmd.id)) throw std::logic_error("duplicate outstanding command ID");
-    if (channel.size() >= limit_) {
+    if (!has_credit(cmd.address.channel)) {
         if (mode_ == AdmissionMode::StrictInputValidation)
             throw std::runtime_error("Host input exceeds MOCS; diagnostic, NOT a protocol error");
         return SubmitResult::Backpressured;
@@ -56,14 +56,24 @@ SubmitResult CommandAdmission::try_accept(const HostCommand& cmd) {
     channel.emplace(cmd.id, cmd);
     return SubmitResult::Accepted;
 }
-bool CommandAdmission::has_credit(ChannelId ch) const { return accepted_.at(ch).size() < limit_; }
+bool CommandAdmission::has_credit(ChannelId ch) const { return outstanding(ch) < limit_; }
 bool CommandAdmission::contains(ChannelId ch, CommandId id) const { return accepted_.at(ch).count(id) != 0; }
-std::size_t CommandAdmission::outstanding(ChannelId ch) const { return accepted_.at(ch).size(); }
+std::size_t CommandAdmission::outstanding(ChannelId ch) const { return accepted_.at(ch).size() + reserved_returns_.at(ch); }
+void CommandAdmission::reserve_return_credit(ChannelId ch, std::size_t count) {
+    if (count > limit_ - outstanding(ch)) throw std::logic_error("imported reads exceed MOCS");
+    reserved_returns_.at(ch) += count;
+}
+void CommandAdmission::release_return_credit(ChannelId ch) {
+    auto& remaining = reserved_returns_.at(ch);
+    if (!remaining) throw std::logic_error("imported read credit underflow");
+    --remaining;
+    notifications_.notify(WaitKey::channel_key(WaitReason::Credit,ch));
+}
 void CommandAdmission::response_delivered(ChannelId ch, CommandId id) {
     if (!accepted_.at(ch).erase(id)) throw std::logic_error("unknown/already-completed command");
     notifications_.notify(WaitKey::channel_key(WaitReason::Credit,ch));
 }
 std::size_t CommandAdmission::total_outstanding() const {
-    std::size_t n=0; for (const auto& ch:accepted_) n+=ch.size(); return n;
+    std::size_t n=0; for (ChannelId ch=0; ch<accepted_.size(); ++ch) n+=outstanding(ch); return n;
 }
 } // namespace hbf_eventlab

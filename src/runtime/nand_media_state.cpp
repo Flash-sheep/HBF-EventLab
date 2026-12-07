@@ -1,4 +1,5 @@
 #include "hbf_eventlab/runtime/nand_media_state.hpp"
+#include "hbf_eventlab/host/workload.hpp"
 
 namespace hbf_eventlab {
 void NandMediaState::validate(PhysicalBlockKey k) const {
@@ -10,7 +11,20 @@ void NandMediaState::erase(PhysicalBlockKey k) {
     validate(k); auto& b = blocks_[k];
     if (b.unusable) throw std::logic_error("erase on unusable physical block");
     const auto next = checked_add(b.erases, 1);
-    b.pages.clear(); b.next_page = 0; b.erases = next;
+    b.pages.clear(); b.initial.reset(); b.next_page = 0; b.erases = next;
+    initial_view_key_.reset();
+}
+void NandMediaState::initialize_block(PhysicalNandAddress a, PageId count, GlobalByteAddress first,
+                                     std::uint64_t page_stride, std::uint64_t fragment_stride,
+                                     std::uint64_t content) {
+    const auto key = block_of(a);
+    validate(key);
+    if (a.page || a.byte_offset || !count || count > geometry_.pages_per_block ||
+        !page_stride || !fragment_stride || blocks_.count(key))
+        throw std::invalid_argument("Initial data requires an unused block at page zero");
+    auto& block = blocks_[key];
+    block.initial = InitialData{count, first, page_stride, fragment_stride, content};
+    block.next_page = count;
 }
 void NandMediaState::program(PhysicalNandAddress a, const PageData& data) {
     const auto k = block_of(a); validate(k);
@@ -26,6 +40,18 @@ const PageData* NandMediaState::read(PhysicalNandAddress a) const {
     auto it = blocks_.find(block_of(a));
     if (it == blocks_.end()) return nullptr;
     if (it->second.unusable) throw std::logic_error("read from unusable physical block requires Host backup");
+    if (const auto& initial = it->second.initial; initial && a.page < initial->pages) {
+        const auto key = std::make_pair(block_of(a), a.page);
+        if (!initial_view_key_ || !(initial_view_key_->first == key.first) ||
+            initial_view_key_->second != key.second) {
+            const auto start = checked_add(initial->first.value, checked_mul(a.page, initial->page_stride));
+            for (std::size_t i = 0; i < initial_view_.size(); ++i)
+                initial_view_[i] = token_for(initial->content, GlobalByteAddress{
+                    checked_add(start, checked_mul(i, initial->fragment_stride))});
+            initial_view_key_ = key;
+        }
+        return &initial_view_;
+    }
     auto p = it->second.pages.find(a.page);
     return p == it->second.pages.end() ? nullptr : &p->second;
 }

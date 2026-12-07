@@ -42,6 +42,8 @@ public:
     AdmissionWaitRegistry& notifications() const { return notifications_; }
     ReadOrderTracker& read_order() { return read_order_; }
     std::size_t total_outstanding() const;
+    void reserve_return_credit(ChannelId, std::size_t);
+    void release_return_credit(ChannelId);
     // Called ONCE when success OR error completion is delivered to Host.
     void response_delivered(ChannelId, CommandId);
 private:
@@ -54,5 +56,6 @@ private:
     AdmissionWaitRegistry& notifications_;
     ReadOrderTracker read_order_;
     std::vector<std::map<CommandId, HostCommand>> accepted_;
+    std::vector<std::size_t> reserved_returns_;
 };
 } // namespace hbf_eventlab
