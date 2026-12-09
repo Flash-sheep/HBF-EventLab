@@ -43,6 +43,13 @@ std::vector<HostDriver::PreparedRequest> HostDriver::prepare(const std::vector<G
     };
     for(const auto& r:input)visit(r.id);
 
+    if (striped_writes_ && input.size() == 1) {
+        if (auto striped = prepare_striped_write(input.front())) {
+            std::vector<PreparedRequest> prepared;
+            prepared.push_back(std::move(*striped));
+            return prepared;
+        }
+    }
     std::map<LogicalBlockKey,std::uint64_t> current;
     std::set<ContentKey> newly_seen;
     std::map<PageKey,std::bitset<fragments_per_dlu>> coverage;
@@ -86,6 +93,63 @@ std::vector<HostDriver::PreparedRequest> HostDriver::prepare(const std::vector<G
     return prepared;
 }
 
+std::optional<HostDriver::PreparedRequest> HostDriver::prepare_striped_write(const GlobalRequest& r) const {
+    const auto channels = channels_.size();
+    if (r.op != Op::Write || r.bytes != channels * dlu_bytes) return {};
+    PreparedRequest result{r, {}, true};
+    std::vector<Fragment> heads;
+    heads.reserve(channels);
+    for (std::size_t lane = 0; lane < channels; ++lane) {
+        auto head = splitter_.fragment(GlobalByteAddress{r.address.value + lane * host_unit_bytes},
+                                       r.content, {}, r.id);
+        if (head.logical.byte_offset || head.address.channel != lane) return {};
+        const ContentKey key{head.logical.block, r.content};
+        const auto version = versions_.find(key);
+        const auto order = version_order_.find(key.block);
+        if (version != versions_.end() && (version->second.aborted ||
+                version->second.defined.count(head.logical.page) ||
+                (order != version_order_.end() && order->second.back().content != r.content)))
+            return {};
+        heads.push_back(head);
+    }
+    result.fragments.reserve(r.bytes / host_unit_bytes);
+    for (std::uint32_t slot = 0; slot < fragments_per_dlu; ++slot) {
+        for (auto f : heads) {
+            f.global.value += slot * channels * host_unit_bytes;
+            f.address.local.value += slot * host_unit_bytes;
+            f.logical.byte_offset += slot * host_unit_bytes;
+            f.data = token_for(r.content, f.global);
+            result.fragments.push_back(f);
+        }
+    }
+    return result;
+}
+
+void HostDriver::register_striped_write(PreparedRequest& item) {
+    const auto& r = item.request;
+    std::vector<std::vector<Fragment>> pages(channels_.size());
+    for (auto& page : pages) page.reserve(fragments_per_dlu);
+    for (auto& f : item.fragments) {
+        next_work_ = checked_add(next_work_, 1);
+        f.id = LogicalWorkId{next_work_};
+        work_.emplace_hint(work_.end(), f.id, Work{f});
+        if (statistics_sink_)
+            statistics_sink_->observe(StatWorkDefined{f.id,r.id,f.address,r.content});
+        pages[f.address.channel].push_back(f);
+    }
+    if (profile_) profile_->add(RuntimeCounter::RegisteredFragments, item.fragments.size());
+    for (auto& page : pages) {
+        const ContentKey content{page.front().logical.block, r.content};
+        auto [version, created] = versions_.try_emplace(content);
+        if (created) version_order_[content.block].push_back(content);
+        version->second.defined[page.front().logical.page].set();
+        version->second.unfinished += page.size();
+        const auto unit = add_unit(Op::Write, std::move(page), content, {});
+        units_.at(unit).striped_write = true;
+    }
+    ++striped_write_groups_;
+}
+
 void HostDriver::register_input(std::vector<PreparedRequest> input) {
     RuntimeScope timing(profile_,RuntimeRegion::RegisterInput);
     std::map<PageKey,std::vector<Fragment>> burst;
@@ -103,6 +167,10 @@ void HostDriver::register_input(std::vector<PreparedRequest> input) {
         if(profile_) {profile_->add(RuntimeCounter::RegisteredGlobals);profile_->peak(RuntimeCounter::ResultsSizePeak,results_.size());}
         if(statistics_sink_)statistics_sink_->observe(StatGlobalDefined{r.id,r.op,r.bytes,r.not_before});
         if(statistics_sink_ && r.offered_at)statistics_sink_->observe(StatInputRegistered{r.id,*r.offered_at,events_.now()});
+        if (item.striped_write) {
+            register_striped_write(item);
+            continue;
+        }
         for(auto& f:item.fragments) {
             next_work_=checked_add(next_work_,1);f.id=LogicalWorkId{next_work_};work_.emplace(f.id,Work{f});
             if(profile_)profile_->add(RuntimeCounter::RegisteredFragments);

@@ -149,6 +149,14 @@ void SimulationSession::enable_fifo_response_batching() {
     if (started_ || input_closed_) throw std::logic_error("configure batching before starting Session");
     device_.enable_fifo_response_batching();
 }
+void SimulationSession::enable_striped_writes() {
+    outside_execution();
+    healthy();
+    if (started_ || input_closed_) throw std::logic_error("configure write batching before starting Session");
+    const auto& values = config_.values();
+    if (values.address.interleave_bytes == host_unit_bytes && values.host.writes == WriteCommandMode::Burst4096)
+        host_.striped_writes_ = true;
+}
 void SimulationSession::set_input_capacity_handler(std::function<void(InputCapacity)> handler) {
     outside_execution();healthy();
     if(started_||input_closed_||!handler)throw std::logic_error("attach capacity handler before session input/advance/close");

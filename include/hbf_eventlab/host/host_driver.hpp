@@ -72,6 +72,7 @@ public:
     // Optional program diagnostics. Attach once before input/start; outlives Host.
     void set_runtime_profile(RuntimeProfile&);
     RuntimeProfile* runtime_profile() const { return profile_; }
+    std::uint64_t striped_write_groups() const { return striped_write_groups_; }
     HostActivity activity() const;
     const std::map<GlobalRequestId,WorkResult>& results() const {return results_;}
     const HostStatistics& statistics() const {return stats_;}
@@ -106,6 +107,7 @@ private:
         ReadHint hint=ReadHint::Regular;
         UnitStage stage=UnitStage::Queued;
         bool replay=false,accepted=false,successful=false;
+        bool striped_write=false;
         std::uint64_t pass=0;
         std::optional<CommandId> command;
         RetryKind retry=RetryKind::None;
@@ -143,7 +145,9 @@ private:
         std::optional<EventId> pump;
     };
     struct Attempt {SendUnitId unit;TransferAttemptId transfer;bool accepted=false;};
-    struct PreparedRequest { GlobalRequest request; std::vector<Fragment> fragments; };
+    struct PreparedRequest { GlobalRequest request; std::vector<Fragment> fragments; bool striped_write=false; };
+    std::optional<PreparedRequest> prepare_striped_write(const GlobalRequest&) const;
+    void register_striped_write(PreparedRequest&);
     std::vector<PreparedRequest> prepare(const std::vector<GlobalRequest>&) const;
     InputAdmission admit_input(const std::vector<GlobalRequest>&,bool initial);
     void reclaim(); // only at stable callback boundaries, never while iterating units
@@ -176,6 +180,9 @@ private:
     void index_unit(const Unit&);
     void unindex_unit(const Unit&);
     void finish_work(LogicalWorkId,bool,const std::string& = {});
+    void finish_striped_write(const Unit&);
+    void reduce_global_work(WorkResult&, std::size_t, bool, const std::string&);
+    void observe_finished_work(LogicalWorkId, const WorkResult&, bool, const std::string&, bool);
     void cancel_unit(Unit&,const std::string&);
     void emit(const char*,const Unit&,CommandId={});
     EventId schedule(Tick,std::function<void()>);
@@ -229,6 +236,8 @@ private:
     // Write responses. Keep true after recovery; old failures affect new versions.
     // Any future non-response error entry must maintain this invariant too.
     bool write_error_seen_=false;
+    bool striped_writes_=false;
+    std::uint64_t striped_write_groups_=0;
     HostStatistics stats_;
     RuntimeProfile* profile_=nullptr;
     IStatisticsSink* statistics_sink_=nullptr;

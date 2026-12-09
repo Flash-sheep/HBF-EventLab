@@ -210,6 +210,7 @@ void HostDriver::accepted(CommandId id,const AcceptedNotice& notice) {
     update_read_indices(u);
     if(u.content) {
         if(u.replay) {if(recovery_.accepted(*u.content,u.pass,u.fragments.front().logical.page))++stats_.replay_passes;}
+        else if (u.striped_write) versions_.at(*u.content).accepted[u.fragments.front().logical.page].set();
         else for(const auto& f:u.fragments)versions_.at(*u.content).accepted[f.logical.page].set(f.logical.byte_offset/64);
     }
     if(!u.replay)for(const auto&f:u.fragments)work_.at(f.id).accepted=true;
@@ -225,10 +226,32 @@ void HostDriver::finish_work(LogicalWorkId id,bool success,const std::string& re
         if(success)version.successful[work.fragment.logical.page].set(work.fragment.logical.byte_offset/host_unit_bytes);
     }
     auto& result=results_.at(work.fragment.parent);
-    if(result.state!=LogicalResult::Pending||!result.remaining)throw std::logic_error("logical work completed twice");
-    --result.remaining;
-    if(success)++stats_.logical_success;
-    else {++stats_.logical_failed;++result.failed;if(result.reason.empty())result.reason=reason;}
+    reduce_global_work(result, 1, success, reason);
+    observe_finished_work(id, result, success, reason, !result.remaining);
+}
+void HostDriver::finish_striped_write(const Unit& unit) {
+    const auto& page = unit.fragments;
+    auto& version = versions_.at(*unit.content);
+    auto& result = results_.at(page.front().parent);
+    if (version.unfinished < page.size()) throw std::logic_error("striped version completion underflow");
+    for (const auto& f : page) {
+        auto& work = work_.at(f.id);
+        if (work.result != LogicalResult::Pending || work.needs_recovery)
+            throw std::logic_error("unexpected progress in striped write");
+        work.result = LogicalResult::Success;
+    }
+    version.unfinished -= page.size();
+    version.successful[page.front().logical.page].set();
+    reduce_global_work(result, page.size(), true, {});
+    for (const auto& f : page)
+        observe_finished_work(f.id, result, true, {}, !result.remaining && f.id == page.back().id);
+}
+void HostDriver::reduce_global_work(WorkResult& result, std::size_t count, bool success, const std::string& reason) {
+    if (result.state != LogicalResult::Pending || result.remaining < count)
+        throw std::logic_error("logical work completed twice");
+    result.remaining -= count;
+    if(success) stats_.logical_success += count;
+    else {stats_.logical_failed += count;result.failed += count;if(result.reason.empty())result.reason=reason;}
     if(!result.remaining) {
         if(!unfinished_globals_)throw std::logic_error("Global completion count underflow");
         result.state=result.failed?LogicalResult::Failed:LogicalResult::Success;
@@ -239,12 +262,15 @@ void HostDriver::finish_work(LogicalWorkId id,bool success,const std::string& re
         // replay or cancellation. Attempts alone never change these aggregates.
         // Update before statistics and the separately scheduled completion event.
     }
+}
+void HostDriver::observe_finished_work(LogicalWorkId id, const WorkResult& result, bool success,
+                                      const std::string& reason, bool terminal) {
     if(statistics_sink_) {
         statistics_sink_->observe(StatWorkFinished{id,events_.now(),success,success?std::string{}:reason});
-        if(!result.remaining)statistics_sink_->observe(StatGlobalFinished{result.id,events_.now(),
+        if(terminal)statistics_sink_->observe(StatGlobalFinished{result.id,events_.now(),
             result.state==LogicalResult::Success,result.reason});
     }
-    if(!result.remaining && completion_) {
+    if(terminal && completion_) {
         const GlobalCompletion completed{result,events_.now()};
         // Run after receive/advance finishes updating attempts and retry state.
         schedule(events_.now(),[this,completed]{completion_(completed);});
@@ -313,7 +339,8 @@ void HostDriver::receive(CommandId id,const DeliveredResponse& response) {
             } else abort_version(*u.content,"WriteStatus:"+std::to_string(static_cast<unsigned>(wr.status)));
         }
         if(success)u.retry=RetryKind::None;
-        if(!u.replay)for(const auto& f:u.fragments)
+        if (u.striped_write && success && !write_error_seen_) finish_striped_write(u);
+        else if(!u.replay)for(const auto& f:u.fragments)
             if(success)finish_work(f.id,true);
             else if(versions_.at(*u.content).aborted)finish_work(f.id,false,versions_.at(*u.content).reason);
     } else {

@@ -26,6 +26,7 @@ public:
     void set_input_capacity_handler(std::function<void(InputCapacity)>);
     void set_device_trace(std::function<void(const DeviceTrace&)>);
     void enable_fifo_response_batching();
+    void enable_striped_writes();
     void initialize_read_only_range(GlobalByteAddress, std::uint64_t bytes, std::uint64_t content);
     // External registration: outside advance/callbacks, before close_input.
     // Rejected batches have the same input-contract atomicity as Host::submit.
